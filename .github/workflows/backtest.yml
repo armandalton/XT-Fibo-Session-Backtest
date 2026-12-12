@@ -1,0 +1,39 @@
+
+name: XT Fibonacci Session Backtest
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Requirements
+        run: |
+          pip install -r requirements.txt
+
+      - name: Run Backtest
+        run: |
+          python backtest.py
+
+      - name: Upload Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: XT-Fibonacci-Backtest-Results
+          path: results/
+          if-no-files-found: error
+          retention-days: 30
