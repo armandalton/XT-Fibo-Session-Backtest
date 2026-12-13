@@ -4,7 +4,7 @@ import json
 import time
 import logging
 from pathlib import Path
-from datetime import datetime, timedelta, timezone, date
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -18,21 +18,21 @@ BASE_URL = "https://fapi.xt.com"
 KLINE_ENDPOINT = "/future/market/v1/public/q/kline"
 
 SYMBOLS = ["btc_usdt", "sol_usdt"]
+
 INTERVAL = "15m"
 INTERVAL_MS = 15 * 60 * 1000
 
 LOOKBACK_DAYS = 90
-API_LIMIT = 1500
-
-# داده تا یک روز قبل از زمان اجرای بک‌تست
-# این کار احتمال دریافت کندل ناقص انتهایی را کاهش می‌دهد.
 END_DELAY_DAYS = 1
+
+# هر درخواست 1000 کندل؛ کمتر از سقف 1500 کندلی XT
+CHUNK_CANDLES = 1000
+API_LIMIT = 1000
 
 FIB_ENTRY = 0.786
 
 INITIAL_EQUITY = 200.0
 
-# Session definitions use each market's LOCAL time.
 SESSIONS = {
     "TOKYO": {
         "timezone": "Asia/Tokyo",
@@ -57,6 +57,8 @@ DATA_DIR = Path("data")
 OUTPUT_DIR.mkdir(exist_ok=True)
 DATA_DIR.mkdir(exist_ok=True)
 
+UTC = timezone.utc
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -64,11 +66,8 @@ logging.basicConfig(
 
 
 # ============================================================
-# TIME HELPERS
+# TIME FUNCTIONS
 # ============================================================
-
-UTC = timezone.utc
-
 
 def now_utc():
     return datetime.now(UTC)
@@ -88,23 +87,21 @@ def floor_interval(dt):
     return from_ms(timestamp)
 
 
-def parse_local_time(value):
+def parse_hhmm(value):
     hour, minute = map(int, value.split(":"))
     return hour, minute
 
 
 def session_datetimes(session_name, session_date):
     """
-    Return session start/end in UTC.
-
-    Session hours are interpreted in their own local timezone.
-    ZoneInfo handles DST transitions automatically.
+    Convert each session's local start/end to UTC.
+    DST is handled by ZoneInfo.
     """
     config = SESSIONS[session_name]
     tz = ZoneInfo(config["timezone"])
 
-    sh, sm = parse_local_time(config["start"])
-    eh, em = parse_local_time(config["end"])
+    sh, sm = parse_hhmm(config["start"])
+    eh, em = parse_hhmm(config["end"])
 
     start_local = datetime(
         session_date.year,
@@ -131,41 +128,45 @@ def session_datetimes(session_name, session_date):
 
 
 def utc_dates_between(start_dt, end_dt):
-    first = start_dt.date() - timedelta(days=2)
+    current = start_dt.date() - timedelta(days=2)
     last = end_dt.date() + timedelta(days=2)
 
-    current = first
     while current <= last:
         yield current
         current += timedelta(days=1)
 
 
 # ============================================================
-# XT API
+# XT API RESPONSE PARSER
 # ============================================================
 
-def parse_candle_timestamp(value):
-    value = int(value)
+def normalize_timestamp(value):
+    timestamp = int(value)
 
-    # XT normally returns milliseconds.
-    # This also tolerates seconds if the format changes.
-    if value < 10_000_000_000:
-        value *= 1000
+    # Seconds -> milliseconds if needed
+    if timestamp < 10_000_000_000:
+        timestamp *= 1000
 
-    return value
+    return timestamp
 
 
 def parse_api_response(payload):
     if not isinstance(payload, dict):
-        raise RuntimeError("Unexpected XT API response.")
+        raise RuntimeError("XT returned an invalid response.")
+
+    error = payload.get("error")
+
+    if isinstance(error, dict):
+        error_code = error.get("code")
+        error_message = error.get("msg")
+
+        if error_code or error_message:
+            if str(error_code).strip() or str(error_message).strip():
+                raise RuntimeError(
+                    f"XT API error: {error_code} | {error_message}"
+                )
 
     result = payload.get("result")
-
-    if result is None:
-        error = payload.get("error", {})
-        raise RuntimeError(
-            f"XT API returned no result: {error} | {payload}"
-        )
 
     if isinstance(result, dict):
         for key in ("items", "list", "data"):
@@ -175,14 +176,14 @@ def parse_api_response(payload):
 
     if not isinstance(result, list):
         raise RuntimeError(
-            f"Unexpected candle result format: {type(result)}"
+            f"Unexpected XT result format: {type(result)}"
         )
 
     candles = []
 
     for item in result:
         try:
-            timestamp = parse_candle_timestamp(item["t"])
+            timestamp = normalize_timestamp(item["t"])
 
             candle = {
                 "timestamp": timestamp,
@@ -203,117 +204,171 @@ def parse_api_response(payload):
     return candles
 
 
+# ============================================================
+# CHUNKED DOWNLOAD
+# ============================================================
+
+def request_one_chunk(session, symbol, start_ms, end_ms):
+    """
+    Fetch one fixed time window.
+
+    end_ms is exclusive in our local filtering.
+    """
+
+    params = {
+        "symbol": symbol,
+        "interval": INTERVAL,
+        "startTime": start_ms,
+        "endTime": end_ms - 1,
+        "limit": API_LIMIT,
+    }
+
+    last_error = None
+
+    for attempt in range(5):
+        try:
+            response = session.get(
+                BASE_URL + KLINE_ENDPOINT,
+                params=params,
+                timeout=40,
+            )
+
+            if response.status_code == 429:
+                wait = min(2 ** (attempt + 1), 30)
+                logging.warning(
+                    "%s rate limited; waiting %s seconds",
+                    symbol,
+                    wait,
+                )
+                time.sleep(wait)
+                continue
+
+            response.raise_for_status()
+
+            payload = response.json()
+            candles = parse_api_response(payload)
+
+            # Keep only candles belonging to this exact chunk.
+            candles = [
+                candle for candle in candles
+                if start_ms <= candle["timestamp"] < end_ms
+            ]
+
+            return candles
+
+        except Exception as exc:
+            last_error = exc
+
+            if attempt < 4:
+                wait = min(2 ** attempt, 20)
+
+                logging.warning(
+                    "%s request failed, attempt %s/5: %s",
+                    symbol,
+                    attempt + 1,
+                    exc,
+                )
+
+                time.sleep(wait)
+
+    raise RuntimeError(
+        f"Failed to download chunk for {symbol}: {last_error}"
+    )
+
+
 def fetch_candles(symbol, start_dt, end_dt):
     """
-    Download candles using XT startTime/endTime pagination.
+    Download the entire requested period in fixed-size windows.
+
+    Does NOT stop just because a response contains fewer than
+    1500 candles.
+
+    Every time window is requested independently.
     """
-    session = requests.Session()
-    session.headers.update({
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "XT-Session-Fibonacci-Backtester/1.0",
-    })
 
     start_ms = to_ms(start_dt)
     end_ms = to_ms(end_dt)
 
-    cursor = start_ms
+    chunk_size_ms = CHUNK_CANDLES * INTERVAL_MS
+
+    session = requests.Session()
+
+    session.headers.update({
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "XT-Session-Fibonacci-Backtester/2.0",
+    })
+
     all_candles = {}
-    page_number = 0
+    cursor = start_ms
+    chunk_number = 0
 
-    while cursor < end_ms:
-        page_number += 1
+    total_expected = (
+        end_ms - start_ms
+    ) // INTERVAL_MS
 
-        params = {
-            "symbol": symbol,
-            "interval": INTERVAL,
-            "startTime": cursor,
-            "endTime": end_ms,
-            "limit": API_LIMIT,
-        }
+    logging.info(
+        "%s: expected candles = %s",
+        symbol,
+        total_expected,
+    )
 
-        response = None
+    try:
+        while cursor < end_ms:
+            chunk_number += 1
 
-        for attempt in range(5):
-            try:
-                response = session.get(
-                    BASE_URL + KLINE_ENDPOINT,
-                    params=params,
-                    timeout=30,
+            chunk_end = min(
+                cursor + chunk_size_ms,
+                end_ms,
+            )
+
+            expected_in_chunk = (
+                chunk_end - cursor
+            ) // INTERVAL_MS
+
+            logging.info(
+                "%s | Chunk %s | %s -> %s | Expected %s",
+                symbol,
+                chunk_number,
+                from_ms(cursor).isoformat(),
+                from_ms(chunk_end).isoformat(),
+                expected_in_chunk,
+            )
+
+            candles = request_one_chunk(
+                session,
+                symbol,
+                cursor,
+                chunk_end,
+            )
+
+            if not candles:
+                raise RuntimeError(
+                    f"{symbol}: XT returned ZERO candles for "
+                    f"chunk {chunk_number} "
+                    f"({from_ms(cursor)} -> {from_ms(chunk_end)}). "
+                    "Download stopped to prevent an incomplete backtest."
                 )
 
-                if response.status_code == 429:
-                    wait = min(2 ** attempt, 30)
-                    logging.warning(
-                        "%s rate limited. Waiting %s seconds.",
-                        symbol,
-                        wait,
-                    )
-                    time.sleep(wait)
-                    continue
+            for candle in candles:
+                all_candles[candle["timestamp"]] = candle
 
-                response.raise_for_status()
-                break
-
-            except requests.RequestException as exc:
-                if attempt == 4:
-                    raise RuntimeError(
-                        f"XT request failed for {symbol}: {exc}"
-                    )
-
-                time.sleep(2 ** attempt)
-
-        if response is None or response.status_code != 200:
-            raise RuntimeError(
-                f"XT request failed. Status: "
-                f"{response.status_code if response else 'No response'}"
-            )
-
-        payload = response.json()
-        candles = parse_api_response(payload)
-
-        if not candles:
             logging.info(
-                "%s: no more candles at %s",
+                "%s | Chunk %s received %s | Total %s / %s",
                 symbol,
-                from_ms(cursor),
+                chunk_number,
+                len(candles),
+                len(all_candles),
+                total_expected,
             )
-            break
 
-        candles.sort(key=lambda x: x["timestamp"])
+            # Move by the fixed requested window,
+            # not by the number of candles returned.
+            cursor = chunk_end
 
-        for candle in candles:
-            ts = candle["timestamp"]
+            time.sleep(0.25)
 
-            if start_ms <= ts < end_ms:
-                all_candles[ts] = candle
-
-        latest_timestamp = candles[-1]["timestamp"]
-
-        next_cursor = latest_timestamp + INTERVAL_MS
-
-        if next_cursor <= cursor:
-            logging.warning(
-                "%s: pagination stopped because cursor did not advance.",
-                symbol,
-            )
-            break
-
-        cursor = next_cursor
-
-        logging.info(
-            "%s | Page %s | Received %s | Total %s",
-            symbol,
-            page_number,
-            len(candles),
-            len(all_candles),
-        )
-
-        if len(candles) < API_LIMIT:
-            break
-
-        time.sleep(0.15)
-
-    session.close()
+    finally:
+        session.close()
 
     output = sorted(
         all_candles.values(),
@@ -324,57 +379,83 @@ def fetch_candles(symbol, start_dt, end_dt):
 
 
 # ============================================================
-# DATA VALIDATION
+# DATA QUALITY CHECK
 # ============================================================
 
-def validate_candles(candles):
-    if not candles:
-        return [], []
+def validate_candles(candles, start_dt, end_dt):
+    start_ms = to_ms(start_dt)
+    end_ms = to_ms(end_dt)
 
-    candles = sorted(
-        candles,
-        key=lambda x: x["timestamp"],
-    )
-
-    clean = []
-    seen = set()
+    unique = {}
 
     for candle in candles:
         ts = candle["timestamp"]
 
-        if ts in seen:
+        if not (start_ms <= ts < end_ms):
             continue
 
-        seen.add(ts)
-
         if (
-            candle["high"] < candle["low"]
-            or candle["open"] <= 0
+            candle["open"] <= 0
             or candle["close"] <= 0
+            or candle["high"] < candle["low"]
         ):
             continue
 
-        clean.append(candle)
+        unique[ts] = candle
+
+    clean = sorted(
+        unique.values(),
+        key=lambda x: x["timestamp"],
+    )
+
+    expected_timestamps = set(
+        range(
+            start_ms,
+            end_ms,
+            INTERVAL_MS,
+        )
+    )
+
+    actual_timestamps = {
+        candle["timestamp"] for candle in clean
+    }
+
+    missing = sorted(
+        expected_timestamps - actual_timestamps
+    )
+
+    unexpected = sorted(
+        actual_timestamps - expected_timestamps
+    )
 
     gaps = []
 
-    for i in range(1, len(clean)):
-        difference = (
-            clean[i]["timestamp"] -
-            clean[i - 1]["timestamp"]
-        )
+    for timestamp in missing:
+        gaps.append({
+            "missing_time_utc": from_ms(timestamp).isoformat(),
+        })
 
-        if difference != INTERVAL_MS:
-            gaps.append({
-                "from": from_ms(clean[i - 1]["timestamp"]).isoformat(),
-                "to": from_ms(clean[i]["timestamp"]).isoformat(),
-                "missing_intervals": max(
-                    0,
-                    difference // INTERVAL_MS - 1,
-                ),
-            })
+    report = {
+        "expected_candles": len(expected_timestamps),
+        "received_candles": len(clean),
+        "missing_candles": len(missing),
+        "unexpected_candles": len(unexpected),
+        "first_candle": (
+            from_ms(clean[0]["timestamp"]).isoformat()
+            if clean else None
+        ),
+        "last_candle": (
+            from_ms(clean[-1]["timestamp"]).isoformat()
+            if clean else None
+        ),
+        "complete": (
+            len(missing) == 0
+            and len(unexpected) == 0
+            and len(clean) == len(expected_timestamps)
+        ),
+    }
 
-    return clean, gaps
+    return clean, gaps, report
 
 
 def save_candles(symbol, candles):
@@ -383,7 +464,11 @@ def save_candles(symbol, candles):
     if not candles:
         return
 
-    with path.open("w", newline="", encoding="utf-8") as file:
+    with path.open(
+        "w",
+        newline="",
+        encoding="utf-8-sig",
+    ) as file:
         writer = csv.DictWriter(
             file,
             fieldnames=list(candles[0].keys()),
@@ -393,6 +478,16 @@ def save_candles(symbol, candles):
         writer.writerows(candles)
 
     logging.info("Saved candles: %s", path)
+
+
+def save_json(path, data):
+    with path.open("w", encoding="utf-8") as file:
+        json.dump(
+            data,
+            file,
+            indent=2,
+            ensure_ascii=False,
+        )
 
 
 # ============================================================
@@ -405,13 +500,6 @@ def get_session_candles(
     end_dt,
     candle_index,
 ):
-    """
-    Session includes candles with:
-        candle open time >= session start
-        candle open time < session end
-
-    A complete session must have every expected 15m candle.
-    """
     start_ms = to_ms(start_dt)
     end_ms = to_ms(end_dt)
 
@@ -443,8 +531,13 @@ def calculate_session_range(session_candles):
     first = session_candles[0]
     last = session_candles[-1]
 
-    high = max(c["high"] for c in session_candles)
-    low = min(c["low"] for c in session_candles)
+    session_high = max(
+        candle["high"] for candle in session_candles
+    )
+
+    session_low = min(
+        candle["low"] for candle in session_candles
+    )
 
     session_open = first["open"]
     session_close = last["close"]
@@ -455,11 +548,12 @@ def calculate_session_range(session_candles):
         # Bullish:
         # Fib 0 = High
         # Fib 1 = Low
-        fib_zero = high
-        fib_one = low
+        fib_zero = session_high
+        fib_one = session_low
 
-        entry = fib_zero - (
-            (fib_zero - fib_one) * FIB_ENTRY
+        entry = (
+            fib_zero
+            - (fib_zero - fib_one) * FIB_ENTRY
         )
 
         stop_loss = fib_one
@@ -471,11 +565,12 @@ def calculate_session_range(session_candles):
         # Bearish:
         # Fib 0 = Low
         # Fib 1 = High
-        fib_zero = low
-        fib_one = high
+        fib_zero = session_low
+        fib_one = session_high
 
-        entry = fib_zero + (
-            (fib_one - fib_zero) * FIB_ENTRY
+        entry = (
+            fib_zero
+            + (fib_one - fib_zero) * FIB_ENTRY
         )
 
         stop_loss = fib_one
@@ -483,6 +578,7 @@ def calculate_session_range(session_candles):
 
     else:
         direction = "DOJI"
+
         fib_zero = None
         fib_one = None
         entry = None
@@ -493,9 +589,9 @@ def calculate_session_range(session_candles):
         "direction": direction,
         "open": session_open,
         "close": session_close,
-        "high": high,
-        "low": low,
-        "range": high - low,
+        "high": session_high,
+        "low": session_low,
+        "range": session_high - session_low,
         "fib_zero": fib_zero,
         "fib_one": fib_one,
         "entry": entry,
@@ -508,12 +604,6 @@ def calculate_session_range(session_candles):
 # ORDER SIMULATION
 # ============================================================
 
-def candle_touches_entry(candle, direction, entry):
-    return (
-        candle["low"] <= entry <= candle["high"]
-    )
-
-
 def simulate_order(
     candles,
     session_end,
@@ -524,22 +614,22 @@ def simulate_order(
     take_profit,
 ):
     """
-    Order becomes active at session_end.
-    It expires at 00:00 UTC of the activation date's next day.
+    The order activates immediately after session_end.
 
-    Entry and exit are simulated on 15m OHLC candles.
+    It remains active until midnight UTC following the
+    activation date.
 
-    Conservative rule:
-    If SL and TP are both touched in one candle,
-    SL is assumed to have happened first.
+    If entry, SL and TP are all touched in one candle,
+    SL is assumed first (conservative assumption).
     """
 
     activation_ms = to_ms(session_end)
     expiry_ms = to_ms(expiry)
 
     entered = False
-    entry_time = None
-    exit_time = None
+
+    entry_time = ""
+    exit_time = ""
     exit_price = None
     exit_reason = None
 
@@ -552,42 +642,19 @@ def simulate_order(
         if ts >= expiry_ms:
             break
 
-        # Waiting for the limit entry
         if not entered:
-            if not candle_touches_entry(
-                candle,
-                direction,
-                entry,
-            ):
+            entry_touched = (
+                candle["low"] <= entry <= candle["high"]
+            )
+
+            if not entry_touched:
                 continue
 
             entered = True
             entry_time = from_ms(ts).isoformat()
 
-            # Conservative same-candle handling:
-            # if both SL and TP are touched, SL wins.
-            if direction == "LONG":
-                sl_hit = candle["low"] <= stop_loss
-                tp_hit = candle["high"] >= take_profit
-            else:
-                sl_hit = candle["high"] >= stop_loss
-                tp_hit = candle["low"] <= take_profit
-
-            if sl_hit:
-                exit_price = stop_loss
-                exit_reason = "SL"
-                exit_time = from_ms(ts).isoformat()
-                break
-
-            if tp_hit:
-                exit_price = take_profit
-                exit_reason = "TP"
-                exit_time = from_ms(ts).isoformat()
-                break
-
-            continue
-
-        # Position is already open
+        # Whether this is the entry candle or a later candle,
+        # evaluate stop/target after the entry condition.
         if direction == "LONG":
             sl_hit = candle["low"] <= stop_loss
             tp_hit = candle["high"] >= take_profit
@@ -676,7 +743,7 @@ def run_backtest(symbol, candles, data_start, data_end):
                 session_date,
             )
 
-            # Ignore sessions outside the downloaded period.
+            # Exclude sessions outside the downloaded period.
             if session_start < data_start:
                 continue
 
@@ -706,7 +773,7 @@ def run_backtest(symbol, candles, data_start, data_end):
                 session_candles
             )
 
-            session_row = {
+            session_results.append({
                 "symbol": symbol,
                 "session": session_name,
                 "session_date": session_date.isoformat(),
@@ -715,9 +782,7 @@ def run_backtest(symbol, candles, data_start, data_end):
                 "timezone": SESSIONS[session_name]["timezone"],
                 "candles": len(session_candles),
                 **calculation,
-            }
-
-            session_results.append(session_row)
+            })
 
             if calculation["direction"] == "DOJI":
                 skipped_sessions.append({
@@ -731,12 +796,9 @@ def run_backtest(symbol, candles, data_start, data_end):
                 })
                 continue
 
-            # Order expiry:
-            # Midnight UTC after the UTC date of activation.
-            activation_date = session_end.date()
-
+            # Expiry = midnight UTC after activation date.
             expiry = datetime.combine(
-                activation_date + timedelta(days=1),
+                session_end.date() + timedelta(days=1),
                 datetime.min.time(),
                 tzinfo=UTC,
             )
@@ -751,7 +813,7 @@ def run_backtest(symbol, candles, data_start, data_end):
                 take_profit=calculation["take_profit"],
             )
 
-            trade = {
+            trades.append({
                 "symbol": symbol,
                 "session": session_name,
                 "session_date": session_date.isoformat(),
@@ -768,9 +830,7 @@ def run_backtest(symbol, candles, data_start, data_end):
                 "stop_loss": calculation["stop_loss"],
                 "take_profit": calculation["take_profit"],
                 **simulation,
-            }
-
-            trades.append(trade)
+            })
 
     return session_results, trades, skipped_sessions
 
@@ -781,22 +841,27 @@ def run_backtest(symbol, candles, data_start, data_end):
 
 def write_csv(path, rows):
     if not rows:
-        logging.warning("No data to write: %s", path)
+        logging.warning("No rows to write: %s", path)
         return
 
     fieldnames = []
 
     for row in rows:
-        for key in row.keys():
+        for key in row:
             if key not in fieldnames:
                 fieldnames.append(key)
 
-    with path.open("w", newline="", encoding="utf-8-sig") as file:
+    with path.open(
+        "w",
+        newline="",
+        encoding="utf-8-sig",
+    ) as file:
         writer = csv.DictWriter(
             file,
             fieldnames=fieldnames,
             extrasaction="ignore",
         )
+
         writer.writeheader()
         writer.writerows(rows)
 
@@ -804,23 +869,30 @@ def write_csv(path, rows):
 
 
 def calculate_summary(trades):
-    summaries = []
-
     grouped = {}
 
     for trade in trades:
-        key = (trade["symbol"], trade["session"])
+        key = (
+            trade["symbol"],
+            trade["session"],
+        )
+
         grouped.setdefault(key, []).append(trade)
 
-    for (symbol, session_name), items in grouped.items():
-        filled = [
-            t for t in items
-            if t["status"] in ("CLOSED", "OPEN_AT_EXPIRY")
-        ]
+    summaries = []
 
+    for (symbol, session_name), items in grouped.items():
         closed = [
             t for t in items
             if t["status"] == "CLOSED"
+        ]
+
+        filled = [
+            t for t in items
+            if t["status"] in (
+                "CLOSED",
+                "OPEN_AT_EXPIRY",
+            )
         ]
 
         wins = [
@@ -865,118 +937,99 @@ def calculate_summary(trades):
     return summaries
 
 
-def save_summary_json(
-    trades,
-    sessions,
-    skipped,
-    data_start,
-    data_end,
-):
-    closed = [
-        t for t in trades
-        if t["status"] == "CLOSED"
-    ]
-
-    wins = [
-        t for t in closed
-        if t["exit_reason"] == "TP"
-    ]
-
-    losses = [
-        t for t in closed
-        if t["exit_reason"] == "SL"
-    ]
-
-    report = {
-        "strategy": "Independent Session Fibonacci 0.786",
-        "symbols": SYMBOLS,
-        "interval": INTERVAL,
-        "lookback_days": LOOKBACK_DAYS,
-        "data_start_utc": data_start.isoformat(),
-        "data_end_utc_exclusive": data_end.isoformat(),
-        "sessions": SESSIONS,
-        "fib_entry": FIB_ENTRY,
-        "initial_equity": INITIAL_EQUITY,
-        "total_sessions": len(sessions),
-        "skipped_sessions": len(skipped),
-        "total_orders": len(trades),
-        "closed_trades": len(closed),
-        "wins": len(wins),
-        "losses": len(losses),
-        "win_rate_percent": (
-            len(wins) / len(closed) * 100
-            if closed else 0
-        ),
-        "total_trade_pnl_percent": sum(
-            t["pnl_percent"] for t in closed
-        ),
-    }
-
-    path = OUTPUT_DIR / "summary.json"
-
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(
-            report,
-            file,
-            indent=2,
-            ensure_ascii=False,
-        )
-
-    logging.info("Created: %s", path)
-
-
 # ============================================================
 # MAIN
 # ============================================================
 
 def main():
+    # Keep a one-day buffer to avoid the latest incomplete candle.
     end_dt = floor_interval(
         now_utc() - timedelta(days=END_DELAY_DAYS)
     )
 
     start_dt = end_dt - timedelta(days=LOOKBACK_DAYS)
 
-    logging.info("=" * 60)
+    expected_candles = (
+        LOOKBACK_DAYS * 24 * 60
+    ) // 15
+
+    logging.info("=" * 65)
     logging.info("XT INDEPENDENT SESSION FIBONACCI BACKTEST")
     logging.info("Symbols: %s", SYMBOLS)
     logging.info("Interval: %s", INTERVAL)
+    logging.info("Expected candles per symbol: %s", expected_candles)
     logging.info("Start UTC: %s", start_dt.isoformat())
     logging.info("End UTC exclusive: %s", end_dt.isoformat())
     logging.info("Fib entry: %s", FIB_ENTRY)
-    logging.info("=" * 60)
+    logging.info("=" * 65)
 
     all_sessions = []
     all_trades = []
     all_skipped = []
 
+    quality_reports = {}
+
+    # --------------------------------------------------------
+    # Download and validate ALL symbols before backtesting.
+    # If any symbol has incomplete history, stop the run.
+    # --------------------------------------------------------
+
+    validated_data = {}
+
     for symbol in SYMBOLS:
+        logging.info("=" * 60)
         logging.info("Downloading %s", symbol)
 
-        candles = fetch_candles(
+        raw_candles = fetch_candles(
             symbol,
             start_dt,
             end_dt,
         )
 
-        candles, gaps = validate_candles(candles)
-
-        logging.info(
-            "%s: downloaded %s candles, found %s gaps",
-            symbol,
-            len(candles),
-            len(gaps),
+        candles, gaps, quality = validate_candles(
+            raw_candles,
+            start_dt,
+            end_dt,
         )
+
+        quality_reports[symbol] = quality
 
         save_candles(symbol, candles)
 
         write_csv(
-            OUTPUT_DIR / f"{symbol}_data_gaps.csv",
+            OUTPUT_DIR / f"{symbol}_missing_candles.csv",
             gaps,
         )
 
-        if not candles:
-            logging.error("No candles downloaded for %s", symbol)
-            continue
+        save_json(
+            OUTPUT_DIR / f"{symbol}_data_quality.json",
+            quality,
+        )
+
+        logging.info(
+            "%s DATA QUALITY: %s",
+            symbol,
+            json.dumps(quality, ensure_ascii=False),
+        )
+
+        if not quality["complete"]:
+            raise RuntimeError(
+                f"\nDATA INCOMPLETE FOR {symbol}\n"
+                f"Expected: {quality['expected_candles']}\n"
+                f"Received: {quality['received_candles']}\n"
+                f"Missing: {quality['missing_candles']}\n"
+                "Backtest was stopped. No incomplete performance "
+                "report will be generated."
+            )
+
+        validated_data[symbol] = candles
+
+    # --------------------------------------------------------
+    # Run backtest only after all data passes validation.
+    # --------------------------------------------------------
+
+    for symbol in SYMBOLS:
+        candles = validated_data[symbol]
 
         sessions, trades, skipped = run_backtest(
             symbol,
@@ -1004,6 +1057,10 @@ def main():
             skipped,
         )
 
+    # --------------------------------------------------------
+    # Combined reports
+    # --------------------------------------------------------
+
     write_csv(
         OUTPUT_DIR / "all_sessions.csv",
         all_sessions,
@@ -1026,21 +1083,62 @@ def main():
         summary,
     )
 
-    save_summary_json(
-        all_trades,
-        all_sessions,
-        all_skipped,
-        start_dt,
-        end_dt,
+    closed = [
+        t for t in all_trades
+        if t["status"] == "CLOSED"
+    ]
+
+    wins = [
+        t for t in closed
+        if t["exit_reason"] == "TP"
+    ]
+
+    losses = [
+        t for t in closed
+        if t["exit_reason"] == "SL"
+    ]
+
+    report = {
+        "strategy": "Independent Session Fibonacci 0.786",
+        "symbols": SYMBOLS,
+        "interval": INTERVAL,
+        "lookback_days": LOOKBACK_DAYS,
+        "data_start_utc": start_dt.isoformat(),
+        "data_end_utc_exclusive": end_dt.isoformat(),
+        "expected_candles_per_symbol": expected_candles,
+        "data_quality": quality_reports,
+        "sessions": SESSIONS,
+        "fib_entry": FIB_ENTRY,
+        "initial_equity": INITIAL_EQUITY,
+        "total_sessions": len(all_sessions),
+        "skipped_sessions": len(all_skipped),
+        "total_orders": len(all_trades),
+        "closed_trades": len(closed),
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate_percent": (
+            len(wins) / len(closed) * 100
+            if closed else 0
+        ),
+        "total_trade_pnl_percent": sum(
+            t["pnl_percent"] for t in closed
+        ),
+    }
+
+    save_json(
+        OUTPUT_DIR / "summary.json",
+        report,
     )
 
-    logging.info("=" * 60)
-    logging.info("BACKTEST COMPLETED")
+    logging.info("=" * 65)
+    logging.info("BACKTEST COMPLETED SUCCESSFULLY")
     logging.info("Sessions: %s", len(all_sessions))
     logging.info("Orders: %s", len(all_trades))
-    logging.info("Skipped: %s", len(all_skipped))
-    logging.info("Output directory: %s", OUTPUT_DIR.resolve())
-    logging.info("=" * 60)
+    logging.info("Closed trades: %s", len(closed))
+    logging.info("Wins: %s", len(wins))
+    logging.info("Losses: %s", len(losses))
+    logging.info("Output: %s", OUTPUT_DIR.resolve())
+    logging.info("=" * 65)
 
 
 if __name__ == "__main__":
